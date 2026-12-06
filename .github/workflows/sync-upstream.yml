@@ -2,15 +2,21 @@ name: Sync upstream
 
 on:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# Never let a scheduled run and a manual run force-push at the same time.
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       # ==========================================
@@ -35,10 +41,76 @@ jobs:
             https://github.com/Yu9191/wloc.git
 
           git fetch origin --prune
-          git fetch upstream --prune
+
+          # ----------------------------------------------------------
+          # 上游可用性
+          #
+          # 上游仓库可达：
+          #   UPSTREAM_AVAILABLE=true，正常同步
+          #
+          # 上游仓库被删 / 不可达：
+          #   UPSTREAM_AVAILABLE=false，保留模式：
+          #   下面 main / geo 同步全部跳过，本 Fork 已有内容
+          #   原样保留。作者跑路，绝不删我们自己的副本。
+          # ----------------------------------------------------------
+          UPSTREAM_AVAILABLE=true
+
+          if ! git fetch upstream --prune; then
+
+            UPSTREAM_AVAILABLE=false
+
+            echo "Upstream fetch failed. Entering preserve mode."
+
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # ==========================================================
+          # 判断 main / geo 是否真的有变化
+          #
+          # upstream HEAD 已经包含在 origin 对应分支的历史里：
+          #   没变化，跳过该分支的 checkout / 提交 / 强推
+          #   （旧逻辑拿恢复后的文件跟 upstream HEAD 比 diff，
+          #   本 Fork 的 workflows 和 heartbeat 是上游没有的，
+          #   所以永远判「有变化」、每小时都产生一个空提交）
+          #
+          # upstream 分支被删：
+          #   同样判为不变化，走保留分支
+          # ==========================================================
+          MAIN_CHANGED=true
+
+          if [ "$UPSTREAM_AVAILABLE" != "true" ]; then
+
+            MAIN_CHANGED=false
+
+          elif ! git show-ref --verify --quiet "refs/remotes/upstream/main"; then
+
+            MAIN_CHANGED=false
+
+          elif git merge-base --is-ancestor upstream/main origin/main; then
+
+            echo "Upstream main unchanged. Nothing to sync."
+            MAIN_CHANGED=false
+
+          fi
+
+          GEO_CHANGED=true
+
+          if [ "$UPSTREAM_AVAILABLE" != "true" ]; then
+
+            GEO_CHANGED=false
+
+          elif ! git show-ref --verify --quiet "refs/remotes/upstream/geo"; then
+
+            GEO_CHANGED=false
+
+          elif git merge-base --is-ancestor upstream/geo origin/geo 2>/dev/null; then
+
+            echo "Upstream geo unchanged. Nothing to sync."
+            GEO_CHANGED=false
+
+          fi
 
           # ==========================================================
           # 同步 main
@@ -52,7 +124,7 @@ jobs:
           # ==========================================================
           echo "=== Check upstream main ==="
 
-          if git show-ref --verify --quiet "refs/remotes/upstream/main"; then
+          if [ "$MAIN_CHANGED" = "true" ]; then
 
             echo "=== Sync main ==="
 
@@ -153,8 +225,7 @@ jobs:
 
           else
 
-            echo "Upstream main does not exist."
-            echo "Skipping main sync."
+            echo "Main sync skipped (unchanged, deleted upstream, or preserve mode)."
 
             # 保留你自己的 main
             git checkout -B main origin/main
@@ -174,7 +245,7 @@ jobs:
           echo ""
           echo "=== Check upstream geo ==="
 
-          if git show-ref --verify --quiet "refs/remotes/upstream/geo"; then
+          if [ "$GEO_CHANGED" = "true" ]; then
 
             echo "=== Sync geo ==="
 
@@ -184,8 +255,7 @@ jobs:
 
           else
 
-            echo "Upstream geo does not exist."
-            echo "Skipping geo sync."
+            echo "Geo sync skipped (unchanged, deleted upstream, or preserve mode)."
 
           fi
 
@@ -275,6 +345,8 @@ jobs:
       - name: Verify branches
         shell: bash
         run: |
+          set +e
+
           echo "=== Origin branches ==="
           git ls-remote --heads origin
 
